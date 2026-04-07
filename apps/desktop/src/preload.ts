@@ -7,6 +7,7 @@ const SET_THEME_CHANNEL = "desktop:set-theme";
 const CONTEXT_MENU_CHANNEL = "desktop:context-menu";
 const OPEN_EXTERNAL_CHANNEL = "desktop:open-external";
 const MENU_ACTION_CHANNEL = "desktop:menu-action";
+const OPEN_PROJECT_CHANNEL = "desktop:open-project";
 const UPDATE_STATE_CHANNEL = "desktop:update-state";
 const UPDATE_GET_STATE_CHANNEL = "desktop:update-get-state";
 const UPDATE_CHECK_CHANNEL = "desktop:update-check";
@@ -33,6 +34,17 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.on(MENU_ACTION_CHANNEL, wrappedListener);
     return () => {
       ipcRenderer.removeListener(MENU_ACTION_CHANNEL, wrappedListener);
+    };
+  },
+  onOpenProjectPath: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, projectPath: unknown) => {
+      if (typeof projectPath !== "string") return;
+      listener(projectPath);
+    };
+
+    ipcRenderer.on(OPEN_PROJECT_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(OPEN_PROJECT_CHANNEL, wrappedListener);
     };
   },
   getUpdateState: () => ipcRenderer.invoke(UPDATE_GET_STATE_CHANNEL),

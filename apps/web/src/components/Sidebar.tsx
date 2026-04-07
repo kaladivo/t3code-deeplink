@@ -1903,6 +1903,21 @@ export default function Sidebar() {
   );
 
   useEffect(() => {
+    const onOpenProjectPath = window.desktopBridge?.onOpenProjectPath;
+    if (typeof onOpenProjectPath !== "function") {
+      return;
+    }
+
+    const unsubscribe = onOpenProjectPath((projectPath) => {
+      void addProjectFromPath(projectPath);
+    });
+
+    return () => {
+      unsubscribe?.();
+    };
+  }, [addProjectFromPath]);
+
+  useEffect(() => {
     const onMouseDown = (event: globalThis.MouseEvent) => {
       if (selectedThreadIds.size === 0) return;
       const target = event.target instanceof HTMLElement ? event.target : null;

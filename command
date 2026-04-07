@@ -1,0 +1,1 @@
+"/Users/kaladivo/workspace/clonned/t3code/apps/desktop/.electron-runtime/T3 Code (Dev).app/Contents/MacOS/Electron" --t3code-dev-root="/Users/kaladivo/workspace/clonned/t3code/apps/desktop" "/Users/kaladivo/workspace/clonned/t3code/apps/desktop/dist-electron/main.js" "t3code://open?path=$(printf '%s' "$PWD" | jq -sRr @uri)"

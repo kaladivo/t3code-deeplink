@@ -29,6 +29,7 @@ import type { ContextMenuItem } from "@t3tools/contracts";
 import { NetService } from "@t3tools/shared/Net";
 import { RotatingFileSink } from "@t3tools/shared/logging";
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
+import { parseDesktopProjectDeepLink } from "./deepLink";
 import { showDesktopConfirmDialog } from "./confirmDialog";
 import { syncShellEnvironment } from "./syncShellEnvironment";
 import { getAutoUpdateDisabledReason, shouldBroadcastDownloadProgress } from "./updateState";
@@ -54,6 +55,7 @@ const SET_THEME_CHANNEL = "desktop:set-theme";
 const CONTEXT_MENU_CHANNEL = "desktop:context-menu";
 const OPEN_EXTERNAL_CHANNEL = "desktop:open-external";
 const MENU_ACTION_CHANNEL = "desktop:menu-action";
+const OPEN_PROJECT_CHANNEL = "desktop:open-project";
 const UPDATE_STATE_CHANNEL = "desktop:update-state";
 const UPDATE_GET_STATE_CHANNEL = "desktop:update-get-state";
 const UPDATE_DOWNLOAD_CHANNEL = "desktop:update-download";
@@ -62,7 +64,8 @@ const UPDATE_CHECK_CHANNEL = "desktop:update-check";
 const GET_WS_URL_CHANNEL = "desktop:get-ws-url";
 const BASE_DIR = process.env.T3CODE_HOME?.trim() || Path.join(OS.homedir(), ".t3");
 const STATE_DIR = Path.join(BASE_DIR, "userdata");
-const DESKTOP_SCHEME = "t3";
+const DESKTOP_ASSET_SCHEME = "t3";
+const DESKTOP_DEEP_LINK_SCHEME = "t3code";
 const ROOT_DIR = Path.resolve(__dirname, "../../..");
 const isDevelopment = Boolean(process.env.VITE_DEV_SERVER_URL);
 const APP_DISPLAY_NAME = isDevelopment ? "T3 Code (Dev)" : "T3 Code (Alpha)";
@@ -96,12 +99,17 @@ let backendWsUrl = "";
 let restartAttempt = 0;
 let restartTimer: ReturnType<typeof setTimeout> | null = null;
 let isQuitting = false;
+let bootstrapCompleted = false;
 let desktopProtocolRegistered = false;
 let aboutCommitHashCache: string | null | undefined;
 let desktopLogSink: RotatingFileSink | null = null;
 let backendLogSink: RotatingFileSink | null = null;
 let restoreStdIoCapture: (() => void) | null = null;
 let backendObservabilitySettings = readPersistedBackendObservabilitySettings();
+const pendingExternalProjectPaths: string[] = [];
+const startupDeepLinks = process.argv.filter((arg) =>
+  arg.startsWith(`${DESKTOP_DEEP_LINK_SCHEME}://`),
+);
 
 let destructiveMenuIconCache: Electron.NativeImage | null | undefined;
 const expectedBackendExitChildren = new WeakSet<ChildProcess.ChildProcess>();
@@ -112,6 +120,10 @@ const desktopRuntimeInfo = resolveDesktopRuntimeInfo({
 });
 const initialUpdateState = (): DesktopUpdateState =>
   createInitialDesktopUpdateState(app.getVersion(), desktopRuntimeInfo);
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+}
 
 function logTimestamp(): string {
   return new Date().toISOString();
@@ -188,6 +200,20 @@ function getSafeExternalUrl(rawUrl: unknown): string | null {
   }
 
   return parsedUrl.toString();
+}
+
+function registerDesktopProtocolClient(): void {
+  try {
+    if (process.defaultApp && process.argv[1]) {
+      app.setAsDefaultProtocolClient(DESKTOP_DEEP_LINK_SCHEME, process.execPath, [
+        Path.resolve(process.argv[1]),
+      ]);
+      return;
+    }
+    app.setAsDefaultProtocolClient(DESKTOP_DEEP_LINK_SCHEME);
+  } catch (error) {
+    console.warn("[desktop] failed to register protocol client", error);
+  }
 }
 
 function getSafeTheme(rawTheme: unknown): DesktopTheme | null {
@@ -286,6 +312,7 @@ function captureBackendOutput(child: ChildProcess.ChildProcess): void {
 }
 
 initializePackagedLogging();
+registerDesktopProtocolClient();
 
 if (process.platform === "linux") {
   app.commandLine.appendSwitch("class", LINUX_WM_CLASS);
@@ -330,7 +357,7 @@ function resolveUpdaterErrorContext(): DesktopUpdateErrorContext {
 
 protocol.registerSchemesAsPrivileged([
   {
-    scheme: DESKTOP_SCHEME,
+    scheme: DESKTOP_ASSET_SCHEME,
     privileges: {
       standard: true,
       secure: true,
@@ -491,6 +518,78 @@ function handleFatalStartupError(stage: string, error: unknown): void {
   app.quit();
 }
 
+function resolveDeepLinkedProjectPath(rawPath: string): string | null {
+  try {
+    const resolvedPath = Path.resolve(rawPath);
+    if (!FS.existsSync(resolvedPath)) {
+      return null;
+    }
+    if (!FS.statSync(resolvedPath).isDirectory()) {
+      return null;
+    }
+    return resolvedPath;
+  } catch {
+    return null;
+  }
+}
+
+function focusWindow(window: BrowserWindow): void {
+  if (!window.isVisible()) {
+    window.show();
+  }
+  window.focus();
+}
+
+function flushPendingExternalProjectPaths(): void {
+  if (!bootstrapCompleted || pendingExternalProjectPaths.length === 0) {
+    return;
+  }
+
+  const targetWindow = mainWindow ?? BrowserWindow.getAllWindows()[0] ?? createWindow();
+  if (mainWindow === null) {
+    mainWindow = targetWindow;
+  }
+
+  if (targetWindow.webContents.isLoadingMainFrame()) {
+    targetWindow.webContents.once("did-finish-load", () => {
+      flushPendingExternalProjectPaths();
+    });
+    return;
+  }
+
+  const queuedPaths = pendingExternalProjectPaths.splice(0, pendingExternalProjectPaths.length);
+  for (const projectPath of queuedPaths) {
+    targetWindow.webContents.send(OPEN_PROJECT_CHANNEL, projectPath);
+  }
+  focusWindow(targetWindow);
+}
+
+function enqueueExternalProjectPath(projectPath: string): void {
+  pendingExternalProjectPaths.push(projectPath);
+  flushPendingExternalProjectPaths();
+}
+
+function handleDesktopDeepLink(rawUrl: string): boolean {
+  const parsed = parseDesktopProjectDeepLink(rawUrl, {
+    scheme: DESKTOP_DEEP_LINK_SCHEME,
+  });
+  if (!parsed) {
+    return false;
+  }
+
+  const projectPath = resolveDeepLinkedProjectPath(parsed.path);
+  if (!projectPath) {
+    const message = `Unable to open project from deep link: ${parsed.path}`;
+    writeDesktopLogHeader(message);
+    console.warn(`[desktop] ${message}`);
+    return true;
+  }
+
+  writeDesktopLogHeader(`received deep link for project=${projectPath}`);
+  enqueueExternalProjectPath(projectPath);
+  return true;
+}
+
 function registerDesktopProtocol(): void {
   if (isDevelopment || desktopProtocolRegistered) return;
 
@@ -505,7 +604,7 @@ function registerDesktopProtocol(): void {
   const staticRootPrefix = `${staticRootResolved}${Path.sep}`;
   const fallbackIndex = Path.join(staticRootResolved, "index.html");
 
-  protocol.registerFileProtocol(DESKTOP_SCHEME, (request, callback) => {
+  protocol.registerFileProtocol(DESKTOP_ASSET_SCHEME, (request, callback) => {
     try {
       const candidate = resolveDesktopStaticPath(staticRootResolved, request.url);
       const resolvedCandidate = Path.resolve(candidate);
@@ -1400,6 +1499,7 @@ function createWindow(): BrowserWindow {
   window.webContents.on("did-finish-load", () => {
     window.setTitle(APP_DISPLAY_NAME);
     emitUpdateState();
+    flushPendingExternalProjectPaths();
   });
   window.once("ready-to-show", () => {
     window.show();
@@ -1409,7 +1509,7 @@ function createWindow(): BrowserWindow {
     void window.loadURL(process.env.VITE_DEV_SERVER_URL as string);
     window.webContents.openDevTools({ mode: "detach" });
   } else {
-    void window.loadURL(`${DESKTOP_SCHEME}://app/index.html`);
+    void window.loadURL(`${DESKTOP_ASSET_SCHEME}://app/index.html`);
   }
 
   window.on("closed", () => {
@@ -1447,6 +1547,8 @@ async function bootstrap(): Promise<void> {
   writeDesktopLogHeader("bootstrap backend start requested");
   mainWindow = createWindow();
   writeDesktopLogHeader("bootstrap main window created");
+  bootstrapCompleted = true;
+  flushPendingExternalProjectPaths();
 }
 
 app.on("before-quit", () => {
@@ -1469,6 +1571,9 @@ app
     void bootstrap().catch((error) => {
       handleFatalStartupError("bootstrap", error);
     });
+    for (const deepLink of startupDeepLinks) {
+      handleDesktopDeepLink(deepLink);
+    }
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -1479,6 +1584,24 @@ app
   .catch((error) => {
     handleFatalStartupError("whenReady", error);
   });
+
+app.on("second-instance", (_event, argv) => {
+  const deepLink = argv.find((arg) => arg.startsWith(`${DESKTOP_DEEP_LINK_SCHEME}://`));
+  if (deepLink) {
+    handleDesktopDeepLink(deepLink);
+    return;
+  }
+
+  const window = mainWindow ?? BrowserWindow.getAllWindows()[0];
+  if (window) {
+    focusWindow(window);
+  }
+});
+
+app.on("open-url", (event, url) => {
+  event.preventDefault();
+  handleDesktopDeepLink(url);
+});
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin" && !isQuitting) {
